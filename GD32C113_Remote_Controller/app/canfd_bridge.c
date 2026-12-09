@@ -143,6 +143,7 @@ static void send_host_frame(uint32_t now_ms)
 
 void canfd_bridge_service(uint32_t now_ms, bool motor_ready, bool host_ready)
 {
+    /* CAN0 透传只接收长度能装入经典 CAN 数据帧的主控报文。 */
     can_receive_message_struct message;
 
     if (host_ready && can_receive_message_length_get(CAN1, CAN_FIFO0) != 0U) {
@@ -152,14 +153,14 @@ void canfd_bridge_service(uint32_t now_ms, bool motor_ready, bool host_ready)
             if (message.rx_sfid == CALIBRATION_COMMAND_ID && message.rx_dlen == 1U) {
                 joystick_calibration_command(message.rx_data[0], now_ms);
             } else if (motor_ready && message.rx_sfid == MOTOR_COMMAND_ID &&
-                       message.rx_dlen >= 2U && message.rx_dlen <= 8U) {
+                       message.rx_dlen <= 8U) {
                 queue_push(&commands, &message, now_ms);
             }
         }
     }
 
     if (motor_ready) {
-        if (encos_motor_receive(now_ms, &message) && host_ready) {
+        if (encos_motor_receive(&message) && host_ready) {
             queue_push(&feedback, &message, now_ms);
         }
         const bridge_frame_t *command = queue_front(&commands, now_ms);

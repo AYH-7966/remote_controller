@@ -5,15 +5,16 @@
 #include <string.h>
 
 #include "gd32c11x.h"
+#include "joystick.h"
 
-/* The Keil IROM region ends before these two 1 KiB Flash pages. */
+/* Keil IROM 不占用这两个用于校准的 1 KiB Flash 页。 */
 #define CAL_PAGE_A                0x0801F800U
 #define CAL_PAGE_B                0x0801FC00U
 #define CAL_RECORD_COMMIT         0x314C4143U
 #define CAL_ADC_MAX               4095U
 #define CAL_ADC_MID               2048U
-#define CAL_CENTER_MS              500U
-#define CAL_RANGE_MS             15000U
+#define CAL_CENTER_MS             1000U
+#define CAL_RANGE_MS             30000U
 #define CAL_CENTER_MAX_SPREAD       32U
 #define CAL_MIN_HALF_TRAVEL        128U
 #define CAL_AXIS_COUNT               2U
@@ -23,7 +24,12 @@ enum {
     CAL_COMMAND_SUBMIT = 0x02,
     CAL_STATUS_RANGE = 0x02,
     CAL_STATUS_SAVED = 0x03,
-    CAL_STATUS_FAILED = 0x80
+    CAL_STATUS_CENTER_UNSTABLE = 0x81,
+    CAL_STATUS_TRAVEL_TOO_SHORT = 0x82,
+    CAL_STATUS_RANGE_TIMEOUT = 0x83,
+    CAL_STATUS_FLASH_FAILED = 0x84,
+    CAL_STATUS_NOT_STARTED = 0x85,
+    CAL_STATUS_SUBMIT_EARLY = 0x86
 };
 
 typedef enum {
@@ -34,14 +40,8 @@ typedef enum {
 } cal_phase_t;
 
 typedef struct {
-    uint16_t minimum;
-    uint16_t center;
-    uint16_t maximum;
-} cal_axis_t;
-
-typedef struct {
     uint32_t generation;
-    cal_axis_t axes[CAL_AXIS_COUNT];
+    joystick_calibration_axis_t axes[CAL_AXIS_COUNT];
     uint32_t checksum;
     uint32_t commit;
 } cal_record_t;
@@ -51,7 +51,7 @@ _Static_assert(sizeof(cal_record_t) == 24U && offsetof(cal_record_t, checksum) =
 
 static cal_phase_t phase;
 static uint32_t phase_started_ms;
-static cal_axis_t draft[CAL_AXIS_COUNT];
+static joystick_calibration_axis_t draft[CAL_AXIS_COUNT];
 static uint32_t center_sum[CAL_AXIS_COUNT];
 static uint16_t center_samples;
 static uint8_t pending_status;
@@ -72,10 +72,10 @@ static uint32_t record_checksum(const cal_record_t *record)
     return ~crc;
 }
 
-static bool axes_valid(const cal_axis_t *axes)
+static bool axes_valid(const joystick_calibration_axis_t *axes)
 {
     for (uint8_t i = 0U; i < CAL_AXIS_COUNT; i++) {
-        const cal_axis_t *axis = &axes[i];
+        const joystick_calibration_axis_t *axis = &axes[i];
         if (axis->maximum > CAL_ADC_MAX ||
             axis->center < axis->minimum + CAL_MIN_HALF_TRAVEL ||
             axis->maximum < axis->center + CAL_MIN_HALF_TRAVEL) {
@@ -97,6 +97,20 @@ static bool record_valid(const cal_record_t *record)
            axes_valid(record->axes);
 }
 
+static void activate_record(uint32_t page, const cal_record_t *record)
+{
+    active_record = *record;
+    active_page = page;
+
+    /* 启动加载和保存成功后，同步有效记录到 Keil Watch 观测变量。 */
+    g_joystick.calibration = (joystick_calibration_info_t){
+        .flash_page = page,
+        .generation = record->generation,
+        .x = record->axes[0],
+        .y = record->axes[1]
+    };
+}
+
 void joystick_calibration_init(void)
 {
     const cal_record_t a = read_record(CAL_PAGE_A);
@@ -104,13 +118,13 @@ void joystick_calibration_init(void)
     const bool a_valid = record_valid(&a);
     const bool b_valid = record_valid(&b);
 
-    active_page = 0U;
     if (a_valid && (!b_valid || (a.generation - b.generation) < 0x80000000U)) {
-        active_page = CAL_PAGE_A;
-        active_record = a;
+        activate_record(CAL_PAGE_A, &a);
     } else if (b_valid) {
-        active_page = CAL_PAGE_B;
-        active_record = b;
+        activate_record(CAL_PAGE_B, &b);
+    } else {
+        active_page = 0U;
+        g_joystick.calibration = (joystick_calibration_info_t){0};
     }
 }
 
@@ -132,7 +146,7 @@ static bool save_record(void)
     fmc_flag_clear(FMC_FLAG_END | FMC_FLAG_PGERR | FMC_FLAG_PGAERR | FMC_FLAG_WPERR);
     fmc_state_enum result = fmc_page_erase(page);
 
-    /* Program the inactive page only. The last doubleword publishes CRC and commit. */
+    /* 写入备用页，最后写校验值和提交标记，掉电时保留原记录。 */
     for (uint32_t offset = 0U; offset < sizeof(record) && result == FMC_READY;
          offset += sizeof(uint64_t)) {
         uint64_t word;
@@ -146,8 +160,7 @@ static bool save_record(void)
         const cal_record_t stored = read_record(page);
         saved = memcmp(&stored, &record, sizeof(record)) == 0;
         if (saved) {
-            active_record = stored;
-            active_page = page;
+            activate_record(page, &stored);
         }
     }
     if (cache_enabled) {
@@ -182,10 +195,17 @@ void joystick_calibration_command(uint8_t command, uint32_t now_ms)
             phase = CAL_CENTER;
         }
     } else if (command == CAL_COMMAND_SUBMIT) {
-        if (phase == CAL_RANGE && (now_ms - phase_started_ms) < CAL_RANGE_MS) {
-            phase = CAL_SAVE;
-        } else if (phase == CAL_IDLE || phase == CAL_RANGE || phase == CAL_CENTER) {
-            finish_calibration(last_result != 0U ? last_result : CAL_STATUS_FAILED);
+        if (phase == CAL_RANGE) {
+            if ((now_ms - phase_started_ms) < CAL_RANGE_MS) {
+                phase = CAL_SAVE;
+            } else {
+                finish_calibration(CAL_STATUS_RANGE_TIMEOUT);
+            }
+        } else if (phase == CAL_CENTER) {
+            finish_calibration(CAL_STATUS_SUBMIT_EARLY);
+        } else if (phase == CAL_IDLE) {
+            /* 重发提交时，回送上一轮校准的结果。 */
+            pending_status = last_result != 0U ? last_result : CAL_STATUS_NOT_STARTED;
         }
     }
 }
@@ -202,7 +222,7 @@ void joystick_calibration_status_acked(uint8_t status)
     }
 }
 
-static uint16_t map_axis(uint16_t raw, const cal_axis_t *axis)
+static uint16_t map_axis(uint16_t raw, const joystick_calibration_axis_t *axis)
 {
     if (raw <= axis->minimum) {
         return 0U;
@@ -253,14 +273,17 @@ void joystick_calibration_update(uint32_t now_ms, uint16_t *x, uint16_t *y)
                 phase_started_ms = now_ms;
                 pending_status = CAL_STATUS_RANGE;
             } else {
-                finish_calibration(CAL_STATUS_FAILED);
+                finish_calibration(CAL_STATUS_CENTER_UNSTABLE);
             }
         }
     } else if (phase == CAL_RANGE && (now_ms - phase_started_ms) >= CAL_RANGE_MS) {
-        finish_calibration(CAL_STATUS_FAILED);
+        finish_calibration(CAL_STATUS_RANGE_TIMEOUT);
     } else if (phase == CAL_SAVE) {
-        const bool saved = axes_valid(draft) && save_record();
-        finish_calibration(saved ? CAL_STATUS_SAVED : CAL_STATUS_FAILED);
+        if (!axes_valid(draft)) {
+            finish_calibration(CAL_STATUS_TRAVEL_TOO_SHORT);
+        } else {
+            finish_calibration(save_record() ? CAL_STATUS_SAVED : CAL_STATUS_FLASH_FAILED);
+        }
     }
 
     if (active_page != 0U) {
