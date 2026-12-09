@@ -1,0 +1,9 @@
+/GD32C11x_AddOn_V1.6.0/
+/GD32C11x_Firmware_Library_V1.7.0/
+/SCH_*.pdf
+/GD32C113_Remote_Controller/Project/Objects/
+/GD32C113_Remote_Controller/Project/Listings/
+/GD32C113_Remote_Controller/Project/build.log
+/GD32C113_Remote_Controller/Project/EventRecorderStub.scvd
+/GD32C113_Remote_Controller/Project/*.uvoptx
+/GD32C113_Remote_Controller/Project/*.uvguix.*
