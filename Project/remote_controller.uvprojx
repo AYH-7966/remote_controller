@@ -277,7 +277,7 @@
               <OCR_RVCT4>
                 <Type>1</Type>
                 <StartAddress>0x8000000</StartAddress>
-                <Size>0x1f800</Size>
+                <Size>0x1f000</Size>
               </OCR_RVCT4>
               <OCR_RVCT5>
                 <Type>1</Type>
@@ -433,6 +433,26 @@
               <FileName>canfd_bridge.h</FileName>
               <FileType>5</FileType>
               <FilePath>..\app\canfd_bridge.h</FilePath>
+            </File>
+            <File>
+              <FileName>canfd_address.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\app\canfd_address.c</FilePath>
+            </File>
+            <File>
+              <FileName>canfd_address.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\app\canfd_address.h</FilePath>
+            </File>
+            <File>
+              <FileName>flash_record.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\app\flash_record.c</FilePath>
+            </File>
+            <File>
+              <FileName>flash_record.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\app\flash_record.h</FilePath>
             </File>
           </Files>
         </Group>

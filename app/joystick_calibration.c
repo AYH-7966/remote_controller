@@ -4,7 +4,7 @@
 #include <stddef.h>
 #include <string.h>
 
-#include "gd32c11x.h"
+#include "flash_record.h"
 #include "joystick.h"
 
 /* Keil IROM 不占用这两个用于校准的 1 KiB Flash 页。 */
@@ -18,6 +18,7 @@
 #define CAL_CENTER_MAX_SPREAD       32U
 #define CAL_MIN_HALF_TRAVEL        128U
 #define CAL_AXIS_COUNT               2U
+#define CAL_FILTER_SAMPLE_COUNT      5U
 
 enum {
     CAL_COMMAND_START = 0x01,
@@ -29,7 +30,8 @@ enum {
     CAL_STATUS_RANGE_TIMEOUT = 0x83,
     CAL_STATUS_FLASH_FAILED = 0x84,
     CAL_STATUS_NOT_STARTED = 0x85,
-    CAL_STATUS_SUBMIT_EARLY = 0x86
+    CAL_STATUS_SUBMIT_EARLY = 0x86,
+    CAL_STATUS_ADC_FAILED = 0x87
 };
 
 typedef enum {
@@ -54,22 +56,59 @@ static uint32_t phase_started_ms;
 static joystick_calibration_axis_t draft[CAL_AXIS_COUNT];
 static uint32_t center_sum[CAL_AXIS_COUNT];
 static uint16_t center_samples;
+static uint16_t filter_samples[CAL_AXIS_COUNT][CAL_FILTER_SAMPLE_COUNT];
+static uint8_t filter_next_index;
+static uint8_t filter_sample_count;
 static uint8_t pending_status;
 static uint8_t last_result;
+static bool completion_pending;
 static uint32_t active_page;
 static cal_record_t active_record;
+static bool spare_page_pending;
 
-static uint32_t record_checksum(const cal_record_t *record)
+static void reset_sample_filter(void)
 {
-    const uint8_t *bytes = (const uint8_t *)record;
-    uint32_t crc = 0xFFFFFFFFU;
-    for (size_t index = 0U; index < offsetof(cal_record_t, checksum); index++) {
-        crc ^= bytes[index];
-        for (uint8_t bit = 0U; bit < 8U; bit++) {
-            crc = (crc & 1U) != 0U ? (crc >> 1U) ^ 0xEDB88320U : crc >> 1U;
+    filter_next_index = 0U;
+    filter_sample_count = 0U;
+}
+
+static uint16_t median_sample(const uint16_t *samples)
+{
+    uint16_t sorted[CAL_FILTER_SAMPLE_COUNT];
+    for (uint8_t i = 0U; i < CAL_FILTER_SAMPLE_COUNT; i++) {
+        uint8_t j = i;
+        while (j > 0U && sorted[j - 1U] > samples[i]) {
+            sorted[j] = sorted[j - 1U];
+            j--;
+        }
+        sorted[j] = samples[i];
+    }
+    return sorted[CAL_FILTER_SAMPLE_COUNT / 2U];
+}
+
+static bool filter_calibration_sample(const uint16_t *raw, uint16_t *filtered)
+{
+    for (uint8_t i = 0U; i < CAL_AXIS_COUNT; i++) {
+        filter_samples[i][filter_next_index] = raw[i];
+    }
+    filter_next_index = (filter_next_index + 1U) % CAL_FILTER_SAMPLE_COUNT;
+    if (filter_sample_count < CAL_FILTER_SAMPLE_COUNT) {
+        filter_sample_count++;
+        if (filter_sample_count < CAL_FILTER_SAMPLE_COUNT) {
+            return false;
         }
     }
-    return ~crc;
+
+    /* 取排序后的第三点，抑制孤立尖峰对校准端点的影响。 */
+    for (uint8_t i = 0U; i < CAL_AXIS_COUNT; i++) {
+        filtered[i] = median_sample(filter_samples[i]);
+    }
+    return true;
+}
+
+static uint32_t spare_page(void)
+{
+    return active_page == CAL_PAGE_A ? CAL_PAGE_B : CAL_PAGE_A;
 }
 
 static bool axes_valid(const joystick_calibration_axis_t *axes)
@@ -93,7 +132,7 @@ static cal_record_t read_record(uint32_t page)
 static bool record_valid(const cal_record_t *record)
 {
     return record->commit == CAL_RECORD_COMMIT &&
-           record->checksum == record_checksum(record) &&
+           record->checksum == flash_record_crc32(record, offsetof(cal_record_t, checksum)) &&
            axes_valid(record->axes);
 }
 
@@ -126,48 +165,33 @@ void joystick_calibration_init(void)
         active_page = 0U;
         g_joystick.calibration = (joystick_calibration_info_t){0};
     }
+    spare_page_pending = true;
+}
+
+void joystick_calibration_prepare_spare_page(void)
+{
+    if (spare_page_pending) {
+        spare_page_pending = false;
+        flash_record_prepare_page(spare_page());
+    }
 }
 
 static bool save_record(void)
 {
-    const uint32_t page = active_page == CAL_PAGE_A ? CAL_PAGE_B : CAL_PAGE_A;
+    const uint32_t page = spare_page();
     cal_record_t record = {
         .generation = active_page == 0U ? 1U : active_record.generation + 1U,
         .commit = CAL_RECORD_COMMIT
     };
     memcpy(record.axes, draft, sizeof(record.axes));
-    record.checksum = record_checksum(&record);
+    record.checksum = flash_record_crc32(&record, offsetof(cal_record_t, checksum));
 
-    const bool cache_enabled = (FMC_WS & FMC_WS_DCEN) != 0U;
-    if (cache_enabled) {
-        fmc_dbus_disable();
+    spare_page_pending = true;
+    if (!flash_record_write(page, &record, sizeof(record))) {
+        return false;
     }
-    fmc_unlock();
-    fmc_flag_clear(FMC_FLAG_END | FMC_FLAG_PGERR | FMC_FLAG_PGAERR | FMC_FLAG_WPERR);
-    fmc_state_enum result = fmc_page_erase(page);
-
-    /* 写入备用页，最后写校验值和提交标记，掉电时保留原记录。 */
-    for (uint32_t offset = 0U; offset < sizeof(record) && result == FMC_READY;
-         offset += sizeof(uint64_t)) {
-        uint64_t word;
-        memcpy(&word, (const uint8_t *)&record + offset, sizeof(word));
-        result = fmc_doubleword_program(page + offset, word);
-    }
-    fmc_lock();
-
-    bool saved = false;
-    if (result == FMC_READY) {
-        const cal_record_t stored = read_record(page);
-        saved = memcmp(&stored, &record, sizeof(record)) == 0;
-        if (saved) {
-            activate_record(page, &stored);
-        }
-    }
-    if (cache_enabled) {
-        fmc_dbus_reset();
-        fmc_dbus_enable();
-    }
-    return saved;
+    activate_record(page, &record);
+    return true;
 }
 
 static void finish_calibration(uint8_t status)
@@ -175,6 +199,14 @@ static void finish_calibration(uint8_t status)
     phase = CAL_IDLE;
     last_result = status;
     pending_status = status;
+    completion_pending = true;
+}
+
+void joystick_calibration_adc_failed(void)
+{
+    if (phase != CAL_IDLE) {
+        finish_calibration(CAL_STATUS_ADC_FAILED);
+    }
 }
 
 void joystick_calibration_command(uint8_t command, uint32_t now_ms)
@@ -189,8 +221,10 @@ void joystick_calibration_command(uint8_t command, uint32_t now_ms)
                 center_sum[i] = 0U;
             }
             center_samples = 0U;
+            reset_sample_filter();
             pending_status = 0U;
             last_result = 0U;
+            completion_pending = false;
             phase_started_ms = now_ms;
             phase = CAL_CENTER;
         }
@@ -210,16 +244,25 @@ void joystick_calibration_command(uint8_t command, uint32_t now_ms)
     }
 }
 
+bool joystick_calibration_active(void)
+{
+    return phase != CAL_IDLE;
+}
+
 uint8_t joystick_calibration_pending_status(void)
 {
     return pending_status;
 }
 
-void joystick_calibration_status_acked(uint8_t status)
+bool joystick_calibration_status_acked(uint8_t status)
 {
-    if (pending_status == status) {
-        pending_status = 0U;
+    if (pending_status != status) {
+        return false;
     }
+    pending_status = 0U;
+    const bool completed = completion_pending;
+    completion_pending = false;
+    return completed;
 }
 
 static uint16_t map_axis(uint16_t raw, const joystick_calibration_axis_t *axis)
@@ -241,24 +284,27 @@ static uint16_t map_axis(uint16_t raw, const joystick_calibration_axis_t *axis)
 void joystick_calibration_update(uint32_t now_ms, uint16_t *x, uint16_t *y)
 {
     const uint16_t raw[CAL_AXIS_COUNT] = {*x, *y};
-
-    if (phase == CAL_CENTER || phase == CAL_RANGE) {
+    uint16_t filtered[CAL_AXIS_COUNT];
+    const bool collecting = phase == CAL_CENTER || phase == CAL_RANGE;
+    if (collecting && filter_calibration_sample(raw, filtered)) {
         for (uint8_t i = 0U; i < CAL_AXIS_COUNT; i++) {
-            if (raw[i] < draft[i].minimum) {
-                draft[i].minimum = raw[i];
+            if (filtered[i] < draft[i].minimum) {
+                draft[i].minimum = filtered[i];
             }
-            if (raw[i] > draft[i].maximum) {
-                draft[i].maximum = raw[i];
+            if (filtered[i] > draft[i].maximum) {
+                draft[i].maximum = filtered[i];
+            }
+        }
+        if (phase == CAL_CENTER) {
+            center_samples++;
+            for (uint8_t i = 0U; i < CAL_AXIS_COUNT; i++) {
+                center_sum[i] += filtered[i];
             }
         }
     }
 
     if (phase == CAL_CENTER) {
-        center_samples++;
-        for (uint8_t i = 0U; i < CAL_AXIS_COUNT; i++) {
-            center_sum[i] += raw[i];
-        }
-        if ((now_ms - phase_started_ms) >= CAL_CENTER_MS) {
+        if (center_samples != 0U && (now_ms - phase_started_ms) >= CAL_CENTER_MS) {
             bool stable = true;
             for (uint8_t i = 0U; i < CAL_AXIS_COUNT; i++) {
                 stable = stable &&
@@ -269,6 +315,7 @@ void joystick_calibration_update(uint32_t now_ms, uint16_t *x, uint16_t *y)
                 draft[i].maximum = draft[i].center;
             }
             if (stable) {
+                reset_sample_filter();
                 phase = CAL_RANGE;
                 phase_started_ms = now_ms;
                 pending_status = CAL_STATUS_RANGE;

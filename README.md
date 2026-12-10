@@ -13,11 +13,13 @@
 | BTN | PA2（12 脚） | 数字输入，由板上 R1（10 kΩ）上拉 | `g_joystick.btn_pressed` |
 | BTN_A / BTN_B | PB0 / PB1（18 / 19 脚） | U12 数字输入，板上电阻上拉，低电平为按下 | `g_joystick.btn_a_pressed` / `g_joystick.btn_b_pressed` |
 
-ADC0 启动校准后约每 1 ms 启动一组 X/Y 采样。主循环在两路 ADC 转换期间继续处理 CAN。X、Y 的范围为 0–4095，有有效摇杆校准时为映射后的值，否则为原始 ADC 值。三个按键独立消抖，按下或松开的电平稳定 10 ms 后才更新，按下为 1、松开为 0。可在 Keil Watch 中查看 `g_joystick`，或通过 U5 接收周期 10 ms 的 `0x300`。
+ADC0 启动校准后约每 1 ms 启动一组 X/Y 采样。主循环在两路 ADC 转换期间继续处理 CAN。X、Y 的范围为 0–4095，有有效摇杆校准时为映射后的值，否则为原始 ADC 值。三个按键独立消抖，按下或松开的电平稳定 10 ms 后才更新，按下为 1、松开为 0。可在 Keil Watch 中查看 `g_joystick`。上电后，主控在当前基准 ID 发送 `01`，手柄才开始以 10 ms 周期上报 `A1` 帧。校准或改址期间暂停 `A1`，最终回执发送成功 2 秒后按本次上电的启动状态恢复。
 
-主控通过 `0x301` 开始、提交摇杆校准，并从 `0x304` 读取结果。Flash 最后两个 1 KiB 页（`0x0801F800`、`0x0801FC00`）交替保存参数，Keil IROM 链接区域为 126 KiB。重启加载最近一次有效记录。全片擦除会清空校准记录。[对接协议](CANFD_PROTOCOL.md)
+上电和 ADC 超时恢复期间，`g_joystick.adc_valid` 为 `false`，X、Y 使用中位值 `2048`。任一通道转换或硬件校准等待达到 5 ms 时，ADC 会自动复位并重新初始化。取得一组完整的新采样后，`adc_valid` 恢复为 `true`。
 
-在 Keil Watch 中展开 `g_joystick.calibration`。`flash_page` 为当前 Flash 页，`0` 表示无有效校准。`generation` 为记录序号，`x` 和 `y` 的 `minimum`、`center`、`maximum` 是有效记录中的原始 ADC 值。收到 `0x304` 的 `03` 后记录这些值，断电重启后应读到同一组值。
+主控在基准 ID 发送 `02 01` 开始校准、发送 `02 02` 提交，并读取 `A2` 帧的状态。Flash 最后两个 1 KiB 页（`0x0801F800`、`0x0801FC00`）交替保存参数。重启加载最近一次有效记录。全片擦除会清空校准记录。 [对接协议](CANFD_PROTOCOL.md)
+
+在 Keil Watch 中展开 `g_joystick.calibration`。`flash_page` 为当前 Flash 页，`0` 表示无有效校准。`generation` 为记录序号，`x` 和 `y` 的 `minimum`、`center`、`maximum` 是有效记录中的原始 ADC 值。收到 `A2 03` 后记录这些值，断电重启后应读到同一组值。
 
 ## CAN 配置
 
@@ -33,7 +35,7 @@ ENCOS V1.14 手册 §7.1 给经典 CAN 的采样点为 76.5%，给 CAN FD + BRS 
 
 U7 连接使用经典 CAN 1 Mbps 问答模式的 ENCOS 电机。总线接 U7 的第 3 脚 CAN_H、第 4 脚 CAN_L，并接共地。U7 第 2 脚为 +12 V，电机按其额定规格独立供电。板上 R35 已接入 120 Ω 终端电阻。
 
-CAN0 的发送地址和接收过滤器固定为标准 ID `0x003`。电机命令和查询均由主控经 `0x302` 下发，电机反馈经 `0x303` 上报，两路按原长度复制数据区。验收时，可从主控单发 `0x302`、DLC `2`、Data `E1 04`，电机无错误时，`0x303` 应返回 6 字节、以 `A0 04` 开头的功率查询应答。
+CAN0 的发送地址和接收过滤器固定为标准 ID `0x003`。U5 电机透传在 `基准 + 1` 双向原样转发 DLC 和数据区。默认基准下，向 `0x301` 单发 `E1 01`，电机正常时同一 ID 应返回以 `A0 01` 开头的 6 字节位置应答。可在 Keil Watch 查看 `g_canfd_base_id` 确认当前基准。
 
 | Keil Watch 表达式 | 含义 |
 | --- | --- |
@@ -46,12 +48,15 @@ CAN0 的发送地址和接收过滤器固定为标准 ID `0x003`。电机命令�
 - X1 是 8 MHz 无源晶振，接 PD0/PD1。沿用 `SystemInit` 的 HXTAL 路径，8 MHz ÷ 2 × 10 ÷ 10 × 30 得到 120 MHz。SYSCLK、AHB、APB2 为 120 MHz，APB1 和 CAN 为 60 MHz，ADC0 为 APB2 ÷ 8，即 15 MHz。SysTick 每 1 ms 计时。
 - H1 的 1–4 脚依次为 SWDIO（PA13）、SWCLK（PA14）、3.3 V 目标电压参考和 GND。当前工作区的 Keil 配置使用 CMSIS-DAP 和 SWD，下载时选择扇区擦除、编程、校验和 Reset and Run。烧录后的硬件复位需要接通探针 RESET 与板上 NRST。
 - BOOT0 由 R3 下拉，使用片内 Flash 启动。Keil 下载算法为 `GD32C11x.FLM`，Flash 为 `0x08000000` 起 128 KiB，SRAM 为 `0x20000000` 起 32 KiB。选择 **Flash → Download** 烧录。
+- Keil IROM 链接区域为 124 KiB。`0x0801F000`、`0x0801F400` 两个 1 KiB 页交替保存 CAN FD 基准 ID。Flash 无有效地址记录时使用 `0x300`。主控在当前基准 ID 发送 `03` 改址，手柄用旧 ID 发送 `A3` 保存成功回执后立即启用新地址。 [对接协议](CANFD_PROTOCOL.md)
+
+校准和基准 ID 各有一页当前有效页和一页备用页。摇杆上报关闭或暂停期间，两路 CAN 连续空闲 50 ms 且收发队列为空时，固件每次只检查一页备用页，有旧数据时提前擦除。正式提交前再次检查整页，未擦空时先擦除一次，再写入和校验新记录。
 
 ## 验证
 
 Keil MDK 5.43、Arm Compiler 6.24 完整重建通过，0 错误、0 警告。编译产物位于 `Project/Objects`，链接映射位于 `Project/Listings`。
 
-本版通过模拟 CAN 和 Flash 测试，覆盖主控空闲时 CAN0 无应用帧、连续下发、0–8 字节双向透传，以及校准成功、失败保留原记录和重启加载后 `g_joystick` 的显示值。
+本版通过模拟 CAN 和 Flash 测试，覆盖校准和改址回执后的 2 秒延时、在线切换和清理旧帧、断电后地址加载，以及延时期间的电机透传。
 
 正式版的下行控制、校准后断电保存，以及接入目标总线后的持续收发仍需实板验证。
 

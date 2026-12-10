@@ -1,6 +1,7 @@
 #ifndef JOYSTICK_H
 #define JOYSTICK_H
 
+#include <stdbool.h>
 #include <stdint.h>
 
 typedef struct {
@@ -22,6 +23,7 @@ typedef struct {
     uint8_t btn_pressed;
     uint8_t btn_a_pressed;
     uint8_t btn_b_pressed;
+    bool adc_valid;
     /* 当前生效的校准参数，供 Keil Watch 查看。 */
     joystick_calibration_info_t calibration;
 } joystick_sample_t;
