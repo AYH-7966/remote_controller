@@ -3,7 +3,7 @@
 #include "flash_record.h"
 
 #define CANFD_DEFAULT_BASE_ID  0x300U
-#define CANFD_MAX_BASE_ID      (0x7FFU - CANFD_MOTOR_ID_OFFSET)
+#define CANFD_MAX_BASE_ID      0x7FDU
 #define ADDRESS_PAGE_A         0x0801F000U
 #define ADDRESS_PAGE_B         0x0801F400U
 #define ADDRESS_RECORD_COMMIT  0x31524441U
