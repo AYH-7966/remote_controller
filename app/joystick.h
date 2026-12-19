@@ -20,6 +20,8 @@ typedef struct {
 typedef struct {
     uint16_t adc_x;
     uint16_t adc_y;
+    uint16_t raw_x;
+    uint16_t raw_y;
     uint8_t btn_pressed;
     uint8_t btn_a_pressed;
     uint8_t btn_b_pressed;

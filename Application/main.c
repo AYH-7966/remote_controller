@@ -69,8 +69,8 @@ static void board_can1_service(void)
         /* 使能 FDEN 后，仲裁段位时序寄存器的高位才生效。 */
         CAN_FDCTL(CAN1) = CAN_FDCTL_FDEN | CAN_FDCTL_TDCEN;
         /* 仲裁段和数据段的预分频均为 1，仲裁段 SJW 为 1 TQ。 */
-        /* CAN1（U5）仲裁段：60 MHz / (1 + 52 + 7) = 1 Mbit/s，采样点 88.33%。 */
-        CAN_BT(CAN1) = BT_BS1(CAN_BT_BS1_52TQ) | BT_BS2(CAN_BT_BS2_7TQ);
+        /* CAN1（U5）仲裁段：60 MHz / (1 + 44 + 15) = 1 Mbit/s，采样点 75%。 */
+        CAN_BT(CAN1) = BT_BS1(CAN_BT_BS1_44TQ) | BT_BS2(CAN_BT_BS2_15TQ);
         /* BRS 数据段：60 MHz / (1 + 9 + 2) = 5 Mbit/s，采样点 83.33%。 */
         CAN_DBT(CAN1) = BT_DSJW(CAN_BT_SJW_2TQ) | BT_DBS1(CAN_DBT_DBS1_9TQ) |
                        BT_DBS2(CAN_DBT_DBS2_2TQ);

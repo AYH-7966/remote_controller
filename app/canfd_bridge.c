@@ -209,6 +209,9 @@ static void handle_host_frame(const can_receive_message_struct *message, uint16_
 static void send_host_frame(uint32_t now_ms, uint16_t base_id)
 {
     const uint8_t cal_status = joystick_calibration_pending_status();
+    const bool collecting = joystick_calibration_collecting();
+    const bool report_ready = collecting ? g_joystick.adc_valid :
+                              report_enabled && !joystick_calibration_active();
     const bridge_frame_t *motor_reply = queue_front(&feedback, now_ms);
     can_transmit_message_struct frame = {
         .tx_sfid = base_id,
@@ -218,7 +221,7 @@ static void send_host_frame(uint32_t now_ms, uint16_t base_id)
         .fd_brs = ENABLE
     };
 
-    /* 优先发送操作回执，校准或改址结束后才调度周期上报。 */
+    /* 操作回执优先。采集中只上报原始值，不改变正常上报的启用状态。 */
     if (address_status != 0U) {
         frame.tx_dlen = 4U;
         frame.tx_data[0] = FEEDBACK_ADDRESS;
@@ -229,10 +232,9 @@ static void send_host_frame(uint32_t now_ms, uint16_t base_id)
         frame.tx_dlen = 2U;
         frame.tx_data[0] = FEEDBACK_CALIBRATION;
         frame.tx_data[1] = cal_status;
-    } else if (report_enabled && !report_hold_active && !joystick_calibration_active() &&
-               (now_ms - last_report_ms) >= INPUT_REPORT_MS) {
-        const uint16_t x = g_joystick.adc_x;
-        const uint16_t y = g_joystick.adc_y;
+    } else if (report_ready && !report_hold_active && (now_ms - last_report_ms) >= INPUT_REPORT_MS) {
+        const uint16_t x = collecting ? g_joystick.raw_x : g_joystick.adc_x;
+        const uint16_t y = collecting ? g_joystick.raw_y : g_joystick.adc_y;
         frame.tx_dlen = 6U;
         frame.tx_data[0] = FEEDBACK_INPUT;
         frame.tx_data[1] = (uint8_t)x;

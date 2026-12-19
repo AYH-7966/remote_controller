@@ -1,0 +1,31 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "GD32C113CB: Attach GCC ELF (CMSIS-DAP / SWD)",
+            "cwd": "${workspaceFolder}",
+            "executable": "${workspaceFolder}/build/remote_controller.elf",
+            "request": "attach",
+            "type": "cortex-debug",
+            "servertype": "openocd",
+            "gdbPath": "/usr/bin/gdb-multiarch",
+            "objdumpPath": "/usr/bin/arm-none-eabi-objdump",
+            "configFiles": [
+                "${workspaceFolder}/Project/gd32c113cb-dap.cfg"
+            ]
+        },
+        {
+            "name": "GD32C113CB: Attach Keil AXF (CMSIS-DAP / SWD)",
+            "cwd": "${workspaceFolder}/Project",
+            "executable": "${workspaceFolder}/Project/Objects/remote_controller.axf",
+            "request": "attach",
+            "type": "cortex-debug",
+            "servertype": "openocd",
+            "gdbPath": "/usr/bin/gdb-multiarch",
+            "objdumpPath": "/usr/bin/arm-none-eabi-objdump",
+            "configFiles": [
+                "${workspaceFolder}/Project/gd32c113cb-dap.cfg"
+            ]
+        }
+    ]
+}

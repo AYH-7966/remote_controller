@@ -4,6 +4,34 @@
 
 [main.c](Application/main.c) 负责板级初始化和主循环，直接调用 [app](app) 中的摇杆采集和 CAN FD 网关应用。CAN FD 的地址和报文格式见 [对接协议](CANFD_PROTOCOL.md)。
 
+## Linux 下使用 ARM GCC 构建和调试
+
+GCC 和 Keil 共用应用源码、CMSIS 和外设库。GCC 的启动文件和链接脚本位于 [Project/GCC](Project/GCC)。应用区为 `0x08000000` 至 `0x0801EFFF`，最后 4 KiB 留给基准 ID 和摇杆校准记录。全片擦除会清空这些记录。
+
+在 Ubuntu 上安装构建和调试工具，使用 CMake 3.20 或更高版本。
+
+```bash
+sudo apt install cmake make gcc-arm-none-eabi binutils-arm-none-eabi libnewlib-arm-none-eabi libnewlib-dev gdb-multiarch openocd
+```
+
+在仓库根目录执行以下命令，默认构建带调试信息的 Debug 固件。
+
+```bash
+cmake -S . -B build
+cmake --build build --parallel
+```
+
+`build/` 中的 `remote_controller.elf` 包含调试符号，`.hex` 和 `.bin` 为固件镜像，`.map` 列出链接布局。裸 BIN 的起始地址为 `0x08000000`。
+
+使用 VS Code 打开仓库根目录，安装 Cortex-Debug。按 `Ctrl+Shift+B` 编译。连接 H1 的 CMSIS-DAP 探针后，按板上实际运行的固件选择调试配置，再按 `F5`。
+
+| 板上固件 | 调试配置 | 对应的符号文件 |
+| --- | --- | --- |
+| ARM GCC | Attach GCC ELF | `build/remote_controller.elf` |
+| Keil | Attach Keil AXF | `Project/Objects/remote_controller.axf` |
+
+两个配置均使用 1 MHz SWD 和硬件断点。附加时会暂停处理器，上报和透传随之暂停，再按 `F5` 继续。附加不会重新编译、复位或烧录。请保留与板上固件同一次构建的符号文件，使用其他构建的文件可能导致断点和变量地址错误。
+
 ## 摇杆采集
 
 | 信号 | MCU 引脚 | 配置 | Keil Watch 表达式 |
@@ -13,7 +41,7 @@
 | BTN | PA2（12 脚） | 数字输入，由板上 R1（10 kΩ）上拉 | `g_joystick.btn_pressed` |
 | BTN_A / BTN_B | PB0 / PB1（18 / 19 脚） | U12 数字输入，板上电阻上拉，低电平为按下 | `g_joystick.btn_a_pressed` / `g_joystick.btn_b_pressed` |
 
-ADC0 启动校准后约每 1 ms 启动一组 X/Y 采样。主循环在两路 ADC 转换期间继续处理 CAN。X、Y 的范围为 0–4095，有有效摇杆校准时为映射后的值，否则为原始 ADC 值。三个按键独立消抖，按下或松开的电平稳定 10 ms 后才更新，按下为 1、松开为 0。可在 Keil Watch 中查看 `g_joystick`。上电后，主控在当前基准 ID 发送 `01`，手柄才开始以 10 ms 周期上报 `A1` 帧。校准或改址期间暂停 `A1`，最终回执发送成功 2 秒后按本次上电的启动状态恢复。
+ADC0 启动校准后约每 1 ms 启动一组 X/Y 采样。主循环在两路 ADC 转换期间继续处理 CAN。X、Y 的范围为 0–4095，有有效摇杆校准时为映射后的值，否则为原始 ADC 值。三个按键独立消抖，按下或松开的电平稳定 10 ms 后才更新，按下为 1、松开为 0。可在 Keil Watch 中查看 `g_joystick`。主控发送 `01` 后，手柄以 10 ms 周期正常上报 `A1`。中位和行程采样期间，手柄按相同周期上报 `g_joystick.raw_x` 和 `raw_y` 的原始 ADC 值，无需预先启动。提交校准、校准失败或改址时暂停 `A1`，最终回执发送成功 2 秒后按本次上电的启动状态恢复。
 
 上电和 ADC 超时恢复期间，`g_joystick.adc_valid` 为 `false`，X、Y 使用中位值 `2048`。任一通道转换或硬件校准等待达到 5 ms 时，ADC 会自动复位并重新初始化。取得一组完整的新采样后，`adc_valid` 恢复为 `true`。
 
@@ -26,8 +54,10 @@ ADC0 启动校准后约每 1 ms 启动一组 X/Y 采样。主循环在两路 ADC
 | 接口与通路 | 控制器和引脚（RX / TX） | 阶段 | 波特率 | 预分频 / BS1 / BS2 / SJW | 实际采样点 |
 | --- | --- | --- | --- | --- | --- |
 | U7，经 U8 | CAN0，PA11 / PA12 | 经典 CAN | 1 Mbps | 3 / 14 / 5 / 1 | 75.00% |
-| U5，经 U9 | CAN1，PB12 / PB13 | ISO CAN FD 仲裁段 | 1 Mbps | 1 / 52 / 7 / 1 | 88.33% |
+| U5，经 U9 | CAN1，PB12 / PB13 | ISO CAN FD 仲裁段 | 1 Mbps | 1 / 44 / 15 / 1 | 75.00% |
 | U5，经 U9 | CAN1，PB12 / PB13 | ISO CAN FD 数据段 | 5 Mbps | 1 / 9 / 2 / 2 | 83.33% |
+
+U5 的仲裁段采样点设为 75%，与 EtherCAT 8CAN 网关的默认配置一致。更换主机时请核对两端的仲裁段采样点，确保在 BRS 位同步切换速率。
 
 ENCOS V1.14 手册 §7.1 给经典 CAN 的采样点为 76.5%，给 CAN FD + BRS 列出的采样点为 88.2%。两路 CAN 使用 60 MHz 的 APB1 时钟。CAN1 的 5 Mbps 数据段每位有 12 个时间量子，采样后的位段和 SJW 均为 2 TQ（约 33.3 ns），发送延迟补偿偏移为 10 个 CAN 时钟周期。CAN1 在初始化模式下启用 FD，配置两段位时序、发送延迟补偿和过滤器，随后等待硬件进入正常模式。Keil Watch 中的 `g_can1_init_stage` 为 `1` 表示等待进入初始化模式，为 `2` 表示等待总线同步，为 `3` 表示已进入正常模式，此时 `g_can1_init_status` 为 `1`。CAN0 初始化结果可查看 `g_can0_init_status`。
 

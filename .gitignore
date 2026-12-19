@@ -7,3 +7,4 @@
 /Project/EventRecorderStub.scvd
 /Project/*.uvoptx
 /Project/*.uvguix.*
+/build/

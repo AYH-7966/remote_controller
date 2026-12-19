@@ -249,6 +249,11 @@ bool joystick_calibration_active(void)
     return phase != CAL_IDLE;
 }
 
+bool joystick_calibration_collecting(void)
+{
+    return phase == CAL_CENTER || phase == CAL_RANGE;
+}
+
 uint8_t joystick_calibration_pending_status(void)
 {
     return pending_status;
@@ -285,8 +290,7 @@ void joystick_calibration_update(uint32_t now_ms, uint16_t *x, uint16_t *y)
 {
     const uint16_t raw[CAL_AXIS_COUNT] = {*x, *y};
     uint16_t filtered[CAL_AXIS_COUNT];
-    const bool collecting = phase == CAL_CENTER || phase == CAL_RANGE;
-    if (collecting && filter_calibration_sample(raw, filtered)) {
+    if (joystick_calibration_collecting() && filter_calibration_sample(raw, filtered)) {
         for (uint8_t i = 0U; i < CAL_AXIS_COUNT; i++) {
             if (filtered[i] < draft[i].minimum) {
                 draft[i].minimum = filtered[i];

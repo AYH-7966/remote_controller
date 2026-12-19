@@ -155,6 +155,8 @@ void joystick_service(uint32_t now_ms)
 
     uint16_t x = adc_x;
     uint16_t y = value;
+    g_joystick.raw_x = x;
+    g_joystick.raw_y = y;
     joystick_calibration_update(now_ms, &x, &y);
     g_joystick.adc_x = x;
     g_joystick.adc_y = y;
