@@ -1,12 +1,18 @@
-# GD32C113 手柄控制器 Keil 工程
+# GD32C113 手柄控制器
 
-打开 [remote_controller.uvprojx](Project/remote_controller.uvprojx)，选择目标 `GD32C113CB`。工程使用 Keil MDK 和 Arm Compiler 6，所需源码来自工作区的 GD32C11x 固件库 V1.7.0。设备包为 `GigaDevice.GD32C11x_DFP.1.6.0`，本机已安装，换机时可从工作区的 AddOn 文件夹导入同一版本的 `.pack`。
+Windows Keil 和 Linux CMake 共用应用源码、CMSIS 和 GD32C11x 固件库 V1.7.0。两套构建都为应用保留 `0x08000000` 至 `0x0801EFFF`，最后 4 KiB 用于存放基准 ID 和摇杆校准记录。烧录时选择扇区擦除，全片擦除会清空这些记录。
 
 [main.c](Application/main.c) 负责板级初始化和主循环，直接调用 [app](app) 中的摇杆采集和 CAN FD 网关应用。CAN FD 的地址和报文格式见 [对接协议](CANFD_PROTOCOL.md)。
 
+## Windows 下使用 Keil 构建和调试
+
+1. 在 Keil MDK 中安装 Arm Compiler 6.24 和器件包 `GigaDevice.GD32C11x_DFP.1.6.0`。
+2. 打开 [remote_controller.uvprojx](Project/remote_controller.uvprojx)，选择目标 `GD32C113CB`，执行 **Rebuild**。调试文件为 `Project/Objects/remote_controller.axf`，链接映射位于 `Project/Listings`。
+3. 按下文的[时钟和下载](#时钟和下载)配置 CMSIS-DAP 和 SWD。执行 **Flash → Download** 烧录，用 **Debug → Start/Stop Debug Session** 进入调试。
+
 ## Linux 下使用 ARM GCC 构建和调试
 
-GCC 和 Keil 共用应用源码、CMSIS 和外设库。GCC 的启动文件和链接脚本位于 [Project/GCC](Project/GCC)。应用区为 `0x08000000` 至 `0x0801EFFF`，最后 4 KiB 留给基准 ID 和摇杆校准记录。全片擦除会清空这些记录。
+GCC 的启动文件和链接脚本位于 [Project/GCC](Project/GCC)。
 
 在 Ubuntu 上安装构建和调试工具，使用 CMake 3.20 或更高版本。
 
@@ -22,6 +28,12 @@ cmake --build build --parallel
 ```
 
 `build/` 中的 `remote_controller.elf` 包含调试符号，`.hex` 和 `.bin` 为固件镜像，`.map` 列出链接布局。裸 BIN 的起始地址为 `0x08000000`。
+
+使用 pyOCD 烧录时，先确认已停止电机控制和其他调试会话，且只连接目标板的 CMSIS-DAP 探针。以下命令假定已安装 pyOCD 并将器件包放在用户主目录，HEX 文件自带写入地址。
+
+```bash
+pyocd load --pack ~/GigaDevice.GD32C11x_DFP.1.6.0.pack -t gd32c113cb -e sector build/remote_controller.hex
+```
 
 使用 VS Code 打开仓库根目录，安装 Cortex-Debug。按 `Ctrl+Shift+B` 编译。连接 H1 的 CMSIS-DAP 探针后，按板上实际运行的固件选择调试配置，再按 `F5`。
 
@@ -47,6 +59,13 @@ ADC0 启动校准后约每 1 ms 启动一组 X/Y 采样。主循环在两路 ADC
 
 主控在基准 ID 发送 `02 01` 开始校准、发送 `02 02` 提交，并读取 `A2` 帧的状态。Flash 最后两个 1 KiB 页（`0x0801F800`、`0x0801FC00`）交替保存参数。重启加载最近一次有效记录。全片擦除会清空校准记录。 [对接协议](CANFD_PROTOCOL.md)
 
+| 校准时收到的回执 | 含义与操作 |
+| --- | --- |
+| `A2 02` | 中位采样完成。将摇杆推到各方向极限，在行程采样开始后 30 秒内提交 |
+| `A2 03` | 校准已保存并校验通过 |
+| `A2 83` | 手柄在行程采样的 30 秒内没有收到提交命令，需重新开始校准 |
+| 主机显示 `timeout` | 主机未按时收到预期回执。按提示区分开始无应答、就绪后缺少最终回执或提交后缺少保存回执。先前的 `02` 只表示就绪，不能据此判断保存结果 |
+
 在 Keil Watch 中展开 `g_joystick.calibration`。`flash_page` 为当前 Flash 页，`0` 表示无有效校准。`generation` 为记录序号，`x` 和 `y` 的 `minimum`、`center`、`maximum` 是有效记录中的原始 ADC 值。收到 `A2 03` 后记录这些值，断电重启后应读到同一组值。
 
 ## CAN 配置
@@ -67,6 +86,8 @@ U7 连接使用经典 CAN 1 Mbps 问答模式的 ENCOS 电机。总线接 U7 的
 
 CAN0 的发送地址和接收过滤器固定为标准 ID `0x003`。U5 电机透传在 `基准 + 1` 双向原样转发 DLC 和数据区。默认基准下，向 `0x301` 单发 `E1 01`，电机正常时同一 ID 应返回以 `A0 01` 开头的 6 字节位置应答。可在 Keil Watch 查看 `g_canfd_base_id` 确认当前基准。
 
+透传地址不能单独设置。U5 只接收基准 ID 和基准 ID 加一的帧，不转发发往 `0x7FF` 的电机改址广播。需要调整主机侧地址时，请修改手柄基准 ID。例如基准从 `0x300` 改为 `0x320`，透传地址随之从 `0x301` 变为 `0x321`，U7 电机仍须使用 `0x003`。
+
 | Keil Watch 表达式 | 含义 |
 | --- | --- |
 | `g_encos_motor.rx_frames` | CAN0 收到的 `0x003` 标准数据帧数 |
@@ -82,12 +103,8 @@ CAN0 的发送地址和接收过滤器固定为标准 ID `0x003`。U5 电机透�
 
 校准和基准 ID 各有一页当前有效页和一页备用页。摇杆上报关闭或暂停期间，两路 CAN 连续空闲 50 ms 且收发队列为空时，固件每次只检查一页备用页，有旧数据时提前擦除。正式提交前再次检查整页，未擦空时先擦除一次，再写入和校验新记录。
 
-## 验证
+## 联调检查
 
-Keil MDK 5.43、Arm Compiler 6.24 完整重建通过，0 错误、0 警告。编译产物位于 `Project/Objects`，链接映射位于 `Project/Listings`。
-
-本版通过模拟 CAN 和 Flash 测试，覆盖校准和改址回执后的 2 秒延时、在线切换和清理旧帧、断电后地址加载，以及延时期间的电机透传。
-
-正式版的下行控制、校准后断电保存，以及接入目标总线后的持续收发仍需实板验证。
+上电后在当前基准 ID 发送 `01`，通过连续收到的 `A1` 帧确认上报已启动。校准时观察原始 X、Y，提交后保持最后一次读数。收到 `A2 03` 后等待 2 秒，以恢复上报的首帧正常坐标替换原始值。若上电后尚未开启上报，需先发送 `01` 才能看到正常坐标。
 
 配置依据为工作区原理图第 2 页、ENCOS V1.14 手册 §7.1、§9.1.4、§9.3、§10.2、§10.5、[GD32C113 数据手册](https://www.gd32mcu.com/data/documents/datasheet/GD32C113xx_Datasheet_Rev1.3.pdf)和 [GD32C11x 用户手册](https://www.gd32mcu.com/data/documents/userManual/GD32C11x_User_Manual_Rev1.4.pdf)。
